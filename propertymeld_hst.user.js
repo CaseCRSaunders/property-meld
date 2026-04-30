@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      10.0
+// @version      10.1
 // @description  Adds a button on Property Meld expenditure pages to automatically add or update an HST (13%) line item. Auto-detects page loads without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
 // @run-at       document-start
 // @grant        none
+// @updateURL    https://raw.githubusercontent.com/CaseCRSaunders/property-meld/main/propertymeld_hst.user.js
+// @downloadURL  https://raw.githubusercontent.com/CaseCRSaunders/property-meld/main/propertymeld_hst.user.js
 // ==/UserScript==
 
 (function () {
