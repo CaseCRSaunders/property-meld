@@ -40,7 +40,7 @@ This is required for the script to inject automatically without prompting a relo
 
 Click the link below to install directly via Tampermonkey:
 
-[**➕ Install Script**](https://raw.githubusercontent.com/YOUR-USERNAME/YOUR-REPO-NAME/main/propertymeld_hst.user.js)
+[**➕ Install Script**](https://raw.githubusercontent.com/CaseCRSaunders/property-meld/main/propertymeld_hst.user.js)
 
 > Tampermonkey will open and show you the script — click **Install** to confirm.
 
