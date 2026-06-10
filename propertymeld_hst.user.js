@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      10.1
+// @version      11.0
 // @description  Adds a button on Property Meld expenditure pages to automatically add or update an HST (13%) line item. Auto-detects page loads without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
@@ -197,9 +197,120 @@
         console.log('[HST Script] Button injected.');
     }
 
+    // ─── Save button intercept ────────────────────────────────────────────────────
+    // Watches for the Save button to appear, then intercepts clicks.
+    // If there are priced line items but no HST row, shows a warning dialog
+    // giving the user the option to add HST first or save anyway.
+    let saveListenerAttached = false;
+
     function removeButton() {
         const btn = document.getElementById('pm-hst-btn');
         if (btn) { btn.remove(); console.log('[HST Script] Button removed.'); }
+        saveListenerAttached = false; // reset so it reattaches on next expenditure page load
+    }
+
+    function hasNonHSTPricedRows() {
+        return getAllRows().some(row => !isHSTRow(row) && (() => {
+            const totalDiv = row.querySelector('.line-item-total');
+            return parseDollar(totalDiv ? totalDiv.textContent : '0') > 0;
+        })());
+    }
+
+    function hasHSTRow() {
+        return getAllRows().some(isHSTRow);
+    }
+
+    function showHSTWarning(onAddHST, onSaveAnyway) {
+        // Backdrop
+        const backdrop = document.createElement('div');
+        Object.assign(backdrop.style, {
+            position:   'fixed',
+            inset:      '0',
+            background: 'rgba(0,0,0,0.45)',
+            zIndex:     '2147483646',
+        });
+
+        // Dialog box
+        const dialog = document.createElement('div');
+        Object.assign(dialog.style, {
+            position:     'fixed',
+            top:          '50%',
+            left:         '50%',
+            transform:    'translate(-50%, -50%)',
+            zIndex:       '2147483647',
+            background:   '#fff',
+            borderRadius: '10px',
+            boxShadow:    '0 8px 32px rgba(0,0,0,0.22)',
+            padding:      '28px 32px 24px',
+            minWidth:     '320px',
+            maxWidth:     '420px',
+            fontFamily:   'system-ui, sans-serif',
+        });
+
+        dialog.innerHTML = `
+            <div style="font-size:20px; margin-bottom:10px;">⚠️ HST Not Added</div>
+            <div style="font-size:14px; color:#444; margin-bottom:22px; line-height:1.5;">
+                This expenditure has line items but no HST has been added yet.<br><br>
+                Would you like to add HST (13%) before saving?
+            </div>
+            <div style="display:flex; gap:10px; justify-content:flex-end;">
+                <button id="pm-warn-save" style="
+                    padding: 9px 18px; border-radius: 6px; border: 1px solid #ccc;
+                    background: #f5f5f5; cursor: pointer; font-size: 13px; font-weight: 600; color: #333;
+                ">Save Anyway</button>
+                <button id="pm-warn-hst" style="
+                    padding: 9px 18px; border-radius: 6px; border: none;
+                    background: #1a56db; color: #fff; cursor: pointer; font-size: 13px; font-weight: 700;
+                ">Add HST First</button>
+            </div>
+        `;
+
+        document.body.appendChild(backdrop);
+        document.body.appendChild(dialog);
+
+        const cleanup = () => { backdrop.remove(); dialog.remove(); };
+
+        dialog.querySelector('#pm-warn-hst').addEventListener('click', () => {
+            cleanup();
+            onAddHST();
+        });
+        dialog.querySelector('#pm-warn-save').addEventListener('click', () => {
+            cleanup();
+            onSaveAnyway();
+        });
+        backdrop.addEventListener('click', () => cleanup()); // dismiss on backdrop click
+    }
+
+    function attachSaveIntercept() {
+        if (saveListenerAttached) return;
+        const saveBtn = document.querySelector('button.expenditures-save-btn');
+        if (!saveBtn) return;
+
+        saveBtn.addEventListener('click', (e) => {
+            // Only warn if there are priced rows but no HST row
+            if (hasNonHSTPricedRows() && !hasHSTRow()) {
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                showHSTWarning(
+                    // "Add HST First" — run the HST handler then re-click save
+                    async () => {
+                        await handleHST();
+                        // Small delay to let React update, then proceed with save
+                        await sleep(400);
+                        saveBtn.click();
+                    },
+                    // "Save Anyway" — just click save again without HST
+                    () => {
+                        saveListenerAttached = false; // detach so next click goes through
+                        saveBtn.click();
+                        saveListenerAttached = true;
+                    }
+                );
+            }
+        }, true); // capture phase so we intercept before React's handler
+
+        saveListenerAttached = true;
+        console.log('[HST Script] Save button intercept attached.');
     }
 
     // ─── Invoice DOM check ────────────────────────────────────────────────────────
@@ -210,6 +321,7 @@
     function checkState() {
         if (isExpenditurePage() && invoiceReady()) {
             injectButton();
+            attachSaveIntercept();
         } else if (!isExpenditurePage()) {
             removeButton();
         }
