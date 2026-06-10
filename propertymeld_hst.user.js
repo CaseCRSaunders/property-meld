@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      12.0
+// @version      13.0
 // @description  Adds a button on Property Meld expenditure pages to automatically add or update an HST (13%) line item. Auto-detects page loads without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
@@ -330,7 +330,6 @@
     function checkState() {
         if (isExpenditurePage() && invoiceReady()) {
             injectButton();
-            attachSaveIntercept();
         } else if (!isExpenditurePage()) {
             removeButton();
         }
@@ -364,6 +363,11 @@
         console.log('[HST Script] Booting. readyState:', document.readyState, '| URL:', location.href);
         console.log('[HST Script] body exists:', !!document.body);
         console.log('[HST Script] isExpenditurePage:', isExpenditurePage());
+
+        // Attach save intercept IMMEDIATELY at document-start — before React
+        // registers any of its own event listeners. This ensures our capture
+        // handler is first in the queue when the Save button is clicked.
+        attachSaveIntercept();
 
         // Start observing the root element — safe even before body exists
         try {
