@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      11.0
+// @version      12.0
 // @description  Adds a button on Property Meld expenditure pages to automatically add or update an HST (13%) line item. Auto-detects page loads without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
@@ -283,34 +283,43 @@
 
     function attachSaveIntercept() {
         if (saveListenerAttached) return;
-        const saveBtn = document.querySelector('button.expenditures-save-btn');
-        if (!saveBtn) return;
 
-        saveBtn.addEventListener('click', (e) => {
-            // Only warn if there are priced rows but no HST row
-            if (hasNonHSTPricedRows() && !hasHSTRow()) {
-                e.stopImmediatePropagation();
-                e.preventDefault();
-                showHSTWarning(
-                    // "Add HST First" — run the HST handler then re-click save
-                    async () => {
-                        await handleHST();
-                        // Small delay to let React update, then proceed with save
-                        await sleep(400);
-                        saveBtn.click();
-                    },
-                    // "Save Anyway" — just click save again without HST
-                    () => {
-                        saveListenerAttached = false; // detach so next click goes through
-                        saveBtn.click();
-                        saveListenerAttached = true;
-                    }
-                );
-            }
-        }, true); // capture phase so we intercept before React's handler
+        // React attaches its listeners at the document root during app init,
+        // so intercepting on the button itself (even in capture) fires too late.
+        // We intercept on document in capture phase — this runs before React sees
+        // the event at all, giving us a chance to cancel it.
+        document.addEventListener('click', (e) => {
+            // Only act if the click target is (or is inside) the save button
+            const saveBtn = e.target.closest('button.expenditures-save-btn');
+            if (!saveBtn) return;
+
+            // Only warn if on expenditure page, priced rows exist, and no HST row
+            if (!isExpenditurePage()) return;
+            if (!hasNonHSTPricedRows() || hasHSTRow()) return;
+            if (!saveListenerAttached) return; // bypass mode
+
+            e.stopImmediatePropagation();
+            e.preventDefault();
+            console.log('[HST Script] Save intercepted — showing HST warning.');
+
+            showHSTWarning(
+                // "Add HST First" — run HST handler then re-trigger save
+                async () => {
+                    await handleHST();
+                    await sleep(500);
+                    saveBtn.click();
+                },
+                // "Save Anyway" — bypass by temporarily disabling intercept
+                () => {
+                    saveListenerAttached = false;
+                    saveBtn.click();
+                    setTimeout(() => { saveListenerAttached = true; }, 100);
+                }
+            );
+        }, true); // true = capture phase, fires before React's handlers
 
         saveListenerAttached = true;
-        console.log('[HST Script] Save button intercept attached.');
+        console.log('[HST Script] Save intercept attached at document level.');
     }
 
     // ─── Invoice DOM check ────────────────────────────────────────────────────────
