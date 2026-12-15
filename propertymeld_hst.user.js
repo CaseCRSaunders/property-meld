@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      14.0
+// @version      14.1
 // @description  Adds a button on Property Meld's bill form (Costs tab) to automatically add or update an HST (13%) line item. Auto-detects the form opening without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
@@ -17,12 +17,6 @@
     const HST_RATE        = 0.13;
     const HST_DESCRIPTION = 'HST';
     const HST_TYPE_VALUE  = 'OTHER';
-
-    // TrueCost (Dec 2026) replaced the expenditure form with a "Bill" flyout on
-    // the meld's Costs tab. The flyout can open without the URL changing, so the
-    // gate is the presence of its own controls rather than a URL pattern.
-    const BILL_FORM = '[data-testid="meld-bill-new-line-item-button"]';
-    const isExpenditurePage = () => !!document.querySelector(BILL_FORM);
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -67,17 +61,56 @@
     }
 
     // ─── Row helpers ──────────────────────────────────────────────────────────────
-    // Line items are addressed by ZERO-BASED INDEX in the test id now; there is
-    // no row container to scope queries inside. Every accessor takes an index.
-    const DESC_EL   = i => document.querySelector(`[data-testid="meld-bill-line-item-description-${i}"]`);
-    const TYPE_EL   = i => document.querySelector(`[data-testid="meld-bill-line-item-type-${i}"]`);
-    // Note the prefix: the amount field is "meld-price-", not "meld-bill-".
-    const COST_EL   = i => document.querySelector(`[data-testid="meld-price-line-item-cost-${i}"]`);
-    const MARKUP_EL = i => document.querySelector(`[data-testid="meld-bill-line-item-markup-${i}"]`);
-    const QTY_EL    = i => document.querySelector(`[data-testid="meld-bill-line-item-quantity-${i}"]`);
 
-    const rowCount  = () =>
-        document.querySelectorAll('[data-testid^="meld-bill-line-item-description-"]').length;
+    // TrueCost (Dec 2026) split the old expenditure form in two, and the button
+    // has to work on BOTH:
+    //   * Meld Cost Items — the "Add Cost" table on the Costs tab, where costs
+    //     are captured. Test ids are meld-cost-line-item-*, the description is
+    //     an <input>, there is no markup column, and saving uses its own
+    //     button whose test id ends with the meld id.
+    //   * Bill flyout — opened with View Bill / Create Bill. Test ids are
+    //     meld-bill-line-item-*, EXCEPT the amount, which is
+    //     meld-price-line-item-cost-*. It has a markup column and a plain
+    //     "Save" button.
+    // Both address line items by ZERO-BASED INDEX; neither has a row container.
+    const FORMS = {
+        bill: {
+            name:    'bill',
+            present: () => !!document.querySelector('[data-testid="meld-bill-new-line-item-button"]'),
+            desc:    i => document.querySelector(`[data-testid="meld-bill-line-item-description-${i}"]`),
+            type:    i => document.querySelector(`[data-testid="meld-bill-line-item-type-${i}"]`),
+            cost:    i => document.querySelector(`[data-testid="meld-price-line-item-cost-${i}"]`),
+            markup:  i => document.querySelector(`[data-testid="meld-bill-line-item-markup-${i}"]`),
+            qty:     i => document.querySelector(`[data-testid="meld-bill-line-item-quantity-${i}"]`),
+            count:   () => document.querySelectorAll('[data-testid^="meld-bill-line-item-description-"]').length,
+            addBtn:  () => document.querySelector('[data-testid="meld-bill-new-line-item-button"]'),
+        },
+        cost: {
+            name:    'cost',
+            present: () => !!document.querySelector('[data-testid="meld-cost-line-item-description-0"]'),
+            desc:    i => document.querySelector(`[data-testid="meld-cost-line-item-description-${i}"]`),
+            type:    i => document.querySelector(`[data-testid="meld-cost-line-item-type-${i}"]`),
+            cost:    i => document.querySelector(`[data-testid="meld-cost-line-item-cost-${i}"]`),
+            markup:  () => null,   // cost items carry no markup
+            qty:     i => document.querySelector(`[data-testid="meld-cost-line-item-quantity-${i}"]`),
+            count:   () => document.querySelectorAll('[data-testid^="meld-cost-line-item-description-"]').length,
+            // "Add Cost" has no test id, so it is matched by name.
+            addBtn:  () => [...document.querySelectorAll('button,a')]
+                             .find(e => (e.textContent || '').trim() === 'Add Cost'),
+        },
+    };
+
+    // The bill flyout sits on top of the Costs tab, so prefer it when both exist.
+    const activeForm = () => (FORMS.bill.present() ? FORMS.bill : FORMS.cost.present() ? FORMS.cost : null);
+    const isExpenditurePage = () => !!activeForm();
+
+    const DESC_EL   = i => activeForm()?.desc(i);
+    const TYPE_EL   = i => activeForm()?.type(i);
+    const COST_EL   = i => activeForm()?.cost(i);
+    const MARKUP_EL = i => activeForm()?.markup(i);
+    const QTY_EL    = i => activeForm()?.qty(i);
+
+    const rowCount  = () => activeForm()?.count() ?? 0;
     const getAllRows = () => Array.from({ length: rowCount() }, (_, i) => i);
 
     const getDesc = i => (DESC_EL(i)?.value || '').trim();
@@ -144,21 +177,21 @@
         const rows      = getAllRows();
 
         const existing = rows.find(isHSTRow);
-        if (existing) {
+        if (existing !== undefined) {
             await fillRow(existing, hstAmount);
             toast(`✅ HST updated: $${hstAmount.toFixed(2)}  (13% of $${subtotal.toFixed(2)})`);
             return;
         }
 
         const blank = rows.find(isBlankRow);
-        if (blank) {
+        if (blank !== undefined) {
             await fillRow(blank, hstAmount);
             toast(`✅ HST added: $${hstAmount.toFixed(2)}  (13% of $${subtotal.toFixed(2)})`);
             return;
         }
 
-        const addBtn = document.querySelector('[data-testid="meld-bill-new-line-item-button"]');
-        if (!addBtn) { toast('⚠️ Could not find the "New line item" button.', true); return; }
+        const addBtn = activeForm()?.addBtn();
+        if (!addBtn) { toast('⚠️ Could not find the button that adds a line.', true); return; }
 
         addBtn.click();
 
@@ -167,10 +200,9 @@
             await sleep(150);
             const updated = getAllRows();
             if (updated.length > rows.length) { newRow = updated[updated.length - 1]; break; }
-            if (newRow === 0) break; // index 0 is falsy but valid
         }
 
-        if (!newRow) { toast('⚠️ New row did not appear — please try again.', true); return; }
+        if (newRow === null) { toast('⚠️ New row did not appear — please try again.', true); return; }
 
         await fillRow(newRow, hstAmount);
         toast(`✅ HST added: $${hstAmount.toFixed(2)}  (13% of $${subtotal.toFixed(2)})`);
@@ -306,8 +338,14 @@
             // by name — and only "Save", never the status button, which reads
             // "Finalize and Sync" (approves AND syncs) or "Mark billed".
             const clicked = e.target.closest('button');
-            const saveBtn = clicked && /^save$/i.test((clicked.textContent || '').trim())
-                ? clicked : null;
+            // Cost Items has its own save button (test id ends with the meld
+            // id); the bill flyout's Save carries no test id at all. Never
+            // match the status button: on a draft it reads "Finalize and
+            // Sync", which approves AND pushes to the accounting system.
+            const saveBtn = clicked && (
+                (clicked.getAttribute('data-testid') || '').startsWith('manual-costs-save-button') ||
+                /^save(\s+all\s+changes)?$/i.test((clicked.textContent || '').trim())
+            ) ? clicked : null;
             if (!saveBtn) return;
 
             // Only warn if on expenditure page, priced rows exist, and no HST row
@@ -340,7 +378,7 @@
     }
 
     // ─── Invoice DOM check ────────────────────────────────────────────────────────
-    const invoiceSelector = '[data-testid="meld-bill-new-line-item-button"], [data-testid^="meld-bill-line-item-description-"]';
+    const invoiceSelector = '[data-testid="meld-bill-new-line-item-button"], [data-testid^="meld-bill-line-item-description-"], [data-testid^="meld-cost-line-item-description-"]';
     const invoiceReady = () => !!document.querySelector(invoiceSelector);
 
     // ─── checkState: the single source of truth for button visibility ─────────────
