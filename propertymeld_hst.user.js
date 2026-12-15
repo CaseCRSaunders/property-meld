@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      14.1
+// @version      14.2
 // @description  Adds a button on Property Meld's bill form (Costs tab) to automatically add or update an HST (13%) line item. Auto-detects the form opening without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
@@ -87,7 +87,7 @@
         },
         cost: {
             name:    'cost',
-            present: () => !!document.querySelector('[data-testid="meld-cost-line-item-description-0"]'),
+            present: () => !!document.querySelector('[data-testid^="meld-cost-line-item-description-"]'),
             desc:    i => document.querySelector(`[data-testid="meld-cost-line-item-description-${i}"]`),
             type:    i => document.querySelector(`[data-testid="meld-cost-line-item-type-${i}"]`),
             cost:    i => document.querySelector(`[data-testid="meld-cost-line-item-cost-${i}"]`),
@@ -248,12 +248,16 @@
     // Watches for the Save button to appear, then intercepts clicks.
     // If there are priced line items but no HST row, shows a warning dialog
     // giving the user the option to add HST first or save anyway.
-    let saveListenerAttached = false;
+    // listenerAdded guards addEventListener (once per page, never reset).
+    // interceptEnabled is the on/off switch: the form being open, and the
+    // temporary bypass when someone chooses "Save Anyway".
+    let listenerAdded = false;
+    let interceptEnabled = false;
 
     function removeButton() {
         const btn = document.getElementById('pm-hst-btn');
         if (btn) { btn.remove(); console.log('[HST Script] Button removed.'); }
-        saveListenerAttached = false; // reset so it reattaches on next expenditure page load
+        interceptEnabled = false; // no form on screen, so nothing to warn about
     }
 
     function hasNonHSTPricedRows() {
@@ -326,7 +330,7 @@
     }
 
     function attachSaveIntercept() {
-        if (saveListenerAttached) return;
+        if (listenerAdded) return;
 
         // React attaches its listeners at the document root during app init,
         // so intercepting on the button itself (even in capture) fires too late.
@@ -351,7 +355,7 @@
             // Only warn if on expenditure page, priced rows exist, and no HST row
             if (!isExpenditurePage()) return;
             if (!hasNonHSTPricedRows() || hasHSTRow()) return;
-            if (!saveListenerAttached) return; // bypass mode
+            if (!interceptEnabled) return; // no form open, or bypassing
 
             e.stopImmediatePropagation();
             e.preventDefault();
@@ -366,14 +370,14 @@
                 },
                 // "Save Anyway" — bypass by temporarily disabling intercept
                 () => {
-                    saveListenerAttached = false;
+                    interceptEnabled = false;
                     saveBtn.click();
-                    setTimeout(() => { saveListenerAttached = true; }, 100);
+                    setTimeout(() => { interceptEnabled = true; }, 100);
                 }
             );
         }, true); // true = capture phase, fires before React's handlers
 
-        saveListenerAttached = true;
+        listenerAdded = true;
         console.log('[HST Script] Save intercept attached at document level.');
     }
 
@@ -385,6 +389,7 @@
     function checkState() {
         if (isExpenditurePage() && invoiceReady()) {
             injectButton();
+            interceptEnabled = true;   // a form is open: warn before saving
         } else if (!isExpenditurePage()) {
             removeButton();
         }
@@ -397,8 +402,11 @@
         if (currentUrl !== lastUrl) {
             console.log('[HST Script] URL changed →', currentUrl);
             lastUrl = currentUrl;
-            checkState();
         }
+        // Always re-evaluate. The cost editor opens inline with no URL change,
+        // so reacting only to navigation left the button missing until the
+        // page was refreshed by hand.
+        checkState();
     }, 300);
 
     // ─── Strategy 2: MutationObserver on document.documentElement ────────────────
