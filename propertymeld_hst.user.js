@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      13.0
-// @description  Adds a button on Property Meld expenditure pages to automatically add or update an HST (13%) line item. Auto-detects page loads without needing a refresh.
+// @version      14.0
+// @description  Adds a button on Property Meld's bill form (Costs tab) to automatically add or update an HST (13%) line item. Auto-detects the form opening without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
 // @run-at       document-start
@@ -18,8 +18,11 @@
     const HST_DESCRIPTION = 'HST';
     const HST_TYPE_VALUE  = 'OTHER';
 
-    const EXPENDITURE_URL = /\/(meld\/[^/]+\/expenditures|melds\/expenditures\/[^/]+)/;
-    const isExpenditurePage = () => EXPENDITURE_URL.test(location.href);
+    // TrueCost (Dec 2026) replaced the expenditure form with a "Bill" flyout on
+    // the meld's Costs tab. The flyout can open without the URL changing, so the
+    // gate is the presence of its own controls rather than a URL pattern.
+    const BILL_FORM = '[data-testid="meld-bill-new-line-item-button"]';
+    const isExpenditurePage = () => !!document.querySelector(BILL_FORM);
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -64,18 +67,26 @@
     }
 
     // ─── Row helpers ──────────────────────────────────────────────────────────────
-    const getAllRows = () => Array.from(document.querySelectorAll('.invoice-line-items-row'));
+    // Line items are addressed by ZERO-BASED INDEX in the test id now; there is
+    // no row container to scope queries inside. Every accessor takes an index.
+    const DESC_EL   = i => document.querySelector(`[data-testid="meld-bill-line-item-description-${i}"]`);
+    const TYPE_EL   = i => document.querySelector(`[data-testid="meld-bill-line-item-type-${i}"]`);
+    // Note the prefix: the amount field is "meld-price-", not "meld-bill-".
+    const COST_EL   = i => document.querySelector(`[data-testid="meld-price-line-item-cost-${i}"]`);
+    const MARKUP_EL = i => document.querySelector(`[data-testid="meld-bill-line-item-markup-${i}"]`);
+    const QTY_EL    = i => document.querySelector(`[data-testid="meld-bill-line-item-quantity-${i}"]`);
 
-    const getDesc = row =>
-        (row.querySelector('textarea[data-testid="expenditure-description-input"]')?.value || '').trim();
+    const rowCount  = () =>
+        document.querySelectorAll('[data-testid^="meld-bill-line-item-description-"]').length;
+    const getAllRows = () => Array.from({ length: rowCount() }, (_, i) => i);
 
-    const isHSTRow = row => getDesc(row).toUpperCase() === HST_DESCRIPTION;
+    const getDesc = i => (DESC_EL(i)?.value || '').trim();
 
-    const isBlankRow = row => {
-        const price = parseFloat(
-            (row.querySelector('input.line-item-price-input')?.value || '0').replace(/[^0-9.-]/g, '')
-        ) || 0;
-        return getDesc(row) === '' && price === 0;
+    const isHSTRow = i => getDesc(i).toUpperCase() === HST_DESCRIPTION;
+
+    const isBlankRow = i => {
+        const price = parseFloat((COST_EL(i)?.value || '0').replace(/[^0-9.-]/g, '')) || 0;
+        return getDesc(i) === '' && price === 0;
     };
 
     function parseDollar(str) {
@@ -83,32 +94,36 @@
         return isNaN(val) ? 0 : val;
     }
 
+    // The rendered Total column carries no test id, so derive each line's total
+    // instead of scraping it. This also stays correct if a markup is applied.
+    function rowTotal(i) {
+        const cost   = parseDollar(COST_EL(i)?.value);
+        const qty    = parseDollar(QTY_EL(i)?.value) || 1;
+        const markup = parseDollar(MARKUP_EL(i)?.value) || 0;
+        return Math.round(cost * qty * (1 + markup / 100) * 100) / 100;
+    }
+
     function calcSubtotal() {
-        const rows = getAllRows();
         let subtotal = 0;
-        rows.forEach(row => {
-            if (isHSTRow(row)) return;
-            const totalDiv = row.querySelector('.line-item-total');
-            subtotal += parseDollar(totalDiv ? totalDiv.textContent : '0');
-        });
+        getAllRows().forEach(i => { if (!isHSTRow(i)) subtotal += rowTotal(i); });
         return Math.round(subtotal * 100) / 100;
     }
 
     // ─── Fill a row with HST values ───────────────────────────────────────────────
-    async function fillRow(row, hstAmount) {
-        const descTA = row.querySelector('textarea[data-testid="expenditure-description-input"]');
+    async function fillRow(i, hstAmount) {
+        const descTA = DESC_EL(i);
         if (descTA) { descTA.focus(); reactSet(descTA, HST_DESCRIPTION); }
         await sleep(150);
 
-        const typeSelect = row.querySelector('select[data-testid="expenditure-type-input"]');
+        const typeSelect = TYPE_EL(i);
         if (typeSelect) reactSet(typeSelect, HST_TYPE_VALUE);
         await sleep(150);
 
-        const qtyInput = row.querySelector('input[data-testid="expenditure-quantity-input"]');
+        const qtyInput = QTY_EL(i);
         if (qtyInput) reactSet(qtyInput, '1');
         await sleep(150);
 
-        const priceInput = row.querySelector('input.line-item-price-input');
+        const priceInput = COST_EL(i);
         if (priceInput) {
             priceInput.focus();
             reactSet(priceInput, hstAmount.toFixed(2));
@@ -142,9 +157,8 @@
             return;
         }
 
-        const addBtn = Array.from(document.querySelectorAll('.line-item-add'))
-            .find(el => el.textContent.includes('Add line item'));
-        if (!addBtn) { toast('⚠️ Could not find "Add line item" button.', true); return; }
+        const addBtn = document.querySelector('[data-testid="meld-bill-new-line-item-button"]');
+        if (!addBtn) { toast('⚠️ Could not find the "New line item" button.', true); return; }
 
         addBtn.click();
 
@@ -153,6 +167,7 @@
             await sleep(150);
             const updated = getAllRows();
             if (updated.length > rows.length) { newRow = updated[updated.length - 1]; break; }
+            if (newRow === 0) break; // index 0 is falsy but valid
         }
 
         if (!newRow) { toast('⚠️ New row did not appear — please try again.', true); return; }
@@ -210,10 +225,7 @@
     }
 
     function hasNonHSTPricedRows() {
-        return getAllRows().some(row => !isHSTRow(row) && (() => {
-            const totalDiv = row.querySelector('.line-item-total');
-            return parseDollar(totalDiv ? totalDiv.textContent : '0') > 0;
-        })());
+        return getAllRows().some(i => !isHSTRow(i) && rowTotal(i) > 0);
     }
 
     function hasHSTRow() {
@@ -290,7 +302,12 @@
         // the event at all, giving us a chance to cancel it.
         document.addEventListener('click', (e) => {
             // Only act if the click target is (or is inside) the save button
-            const saveBtn = e.target.closest('button.expenditures-save-btn');
+            // The Save button carries no test id on the bill flyout, so match it
+            // by name — and only "Save", never the status button, which reads
+            // "Finalize and Sync" (approves AND syncs) or "Mark billed".
+            const clicked = e.target.closest('button');
+            const saveBtn = clicked && /^save$/i.test((clicked.textContent || '').trim())
+                ? clicked : null;
             if (!saveBtn) return;
 
             // Only warn if on expenditure page, priced rows exist, and no HST row
@@ -323,7 +340,7 @@
     }
 
     // ─── Invoice DOM check ────────────────────────────────────────────────────────
-    const invoiceSelector = '.invoice-line-items-row, .invoice-table, .line-item-add';
+    const invoiceSelector = '[data-testid="meld-bill-new-line-item-button"], [data-testid^="meld-bill-line-item-description-"]';
     const invoiceReady = () => !!document.querySelector(invoiceSelector);
 
     // ─── checkState: the single source of truth for button visibility ─────────────
