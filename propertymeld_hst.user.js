@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Property Meld – Auto HST Line Item (13%)
 // @namespace    http://tampermonkey.net/
-// @version      14.2
+// @version      14.3
 // @description  Adds a button on Property Meld's bill form (Costs tab) to automatically add or update an HST (13%) line item. Auto-detects the form opening without needing a refresh.
 // @author       You
 // @match        https://app.propertymeld.com/*
@@ -73,6 +73,19 @@
     //     meld-price-line-item-cost-*. It has a markup column and a plain
     //     "Save" button.
     // Both address line items by ZERO-BASED INDEX; neither has a row container.
+    //
+    // Counting trap (confirmed live 2026-12-18): every line ALSO renders wrapper
+    // divs whose test ids read "...-description-row-0", "...-price-row-0" and so
+    // on. A plain prefix match therefore counts each line TWICE — a 3-line bill
+    // reported 6 rows. Indexes 3-5 then addressed lines that don't exist, every
+    // accessor returned null, and such a phantom looked BLANK (no description,
+    // no price), so the HST button filled nothing, never reached the add-a-line
+    // step, and still reported success. Match the exact numeric form instead.
+    const strictCount = (prefix) =>
+        [...document.querySelectorAll(`[data-testid^="${prefix}"]`)]
+            .filter(el => new RegExp(`^${prefix}\\d+$`).test(el.getAttribute('data-testid') || ''))
+            .length;
+
     const FORMS = {
         bill: {
             name:    'bill',
@@ -82,8 +95,11 @@
             cost:    i => document.querySelector(`[data-testid="meld-price-line-item-cost-${i}"]`),
             markup:  i => document.querySelector(`[data-testid="meld-bill-line-item-markup-${i}"]`),
             qty:     i => document.querySelector(`[data-testid="meld-bill-line-item-quantity-${i}"]`),
-            count:   () => document.querySelectorAll('[data-testid^="meld-bill-line-item-description-"]').length,
-            addBtn:  () => document.querySelector('[data-testid="meld-bill-new-line-item-button"]'),
+            count:   () => strictCount('meld-bill-line-item-description-'),
+            addBtn:  () => document.querySelector('[data-testid="meld-bill-new-line-item-button"]')
+                        || [...document.querySelectorAll('button,a')]
+                             .find(e => e.offsetParent && /^new\s+line\s+item$/i.test((e.textContent || '').trim()))
+                        || null,
         },
         cost: {
             name:    'cost',
@@ -93,10 +109,13 @@
             cost:    i => document.querySelector(`[data-testid="meld-cost-line-item-cost-${i}"]`),
             markup:  () => null,   // cost items carry no markup
             qty:     i => document.querySelector(`[data-testid="meld-cost-line-item-quantity-${i}"]`),
-            count:   () => document.querySelectorAll('[data-testid^="meld-cost-line-item-description-"]').length,
-            // "Add Cost" has no test id, so it is matched by name.
+            count:   () => strictCount('meld-cost-line-item-description-'),
+            // The "Add Cost" button itself carries no test id, so match it by
+            // name; the Costs tab's own wrapper is the fallback.
             addBtn:  () => [...document.querySelectorAll('button,a')]
-                             .find(e => (e.textContent || '').trim() === 'Add Cost'),
+                             .find(e => e.offsetParent && /^add\s+cost$/i.test((e.textContent || '').trim()))
+                        || document.querySelector('[data-testid="meld-details-costs-add-line-item"] button, [data-testid="meld-details-costs-add-line-item"] a')
+                        || null,
         },
     };
 
@@ -117,7 +136,11 @@
 
     const isHSTRow = i => getDesc(i).toUpperCase() === HST_DESCRIPTION;
 
+    // A row only counts as blank if its fields are actually on the page. Without
+    // this check an index that addresses nothing reads as empty, and the HST
+    // then gets "written" to a line that doesn't exist.
     const isBlankRow = i => {
+        if (!DESC_EL(i) || !COST_EL(i)) return false;
         const price = parseFloat((COST_EL(i)?.value || '0').replace(/[^0-9.-]/g, '')) || 0;
         return getDesc(i) === '' && price === 0;
     };
@@ -143,9 +166,13 @@
     }
 
     // ─── Fill a row with HST values ───────────────────────────────────────────────
+    // Returns false rather than reporting a success that never happened: writing
+    // to a row whose fields aren't there is the failure worth shouting about.
     async function fillRow(i, hstAmount) {
         const descTA = DESC_EL(i);
-        if (descTA) { descTA.focus(); reactSet(descTA, HST_DESCRIPTION); }
+        if (!descTA || !COST_EL(i)) return false;
+        descTA.focus();
+        reactSet(descTA, HST_DESCRIPTION);
         await sleep(150);
 
         const typeSelect = TYPE_EL(i);
@@ -163,6 +190,7 @@
             priceInput.blur();
         }
         await sleep(150);
+        return true;
     }
 
     // ─── Main HST handler ─────────────────────────────────────────────────────────
@@ -170,7 +198,7 @@
         const subtotal = calcSubtotal();
         if (subtotal === 0) {
             toast('⚠️ No totals found — enter your line items first.', true);
-            return;
+            return false;
         }
 
         const hstAmount = Math.round(subtotal * HST_RATE * 100) / 100;
@@ -178,20 +206,26 @@
 
         const existing = rows.find(isHSTRow);
         if (existing !== undefined) {
-            await fillRow(existing, hstAmount);
+            if (!(await fillRow(existing, hstAmount))) {
+                toast('⚠️ Could not write to the HST line — please try again.', true);
+                return false;
+            }
             toast(`✅ HST updated: $${hstAmount.toFixed(2)}  (13% of $${subtotal.toFixed(2)})`);
-            return;
+            return true;
         }
 
         const blank = rows.find(isBlankRow);
         if (blank !== undefined) {
-            await fillRow(blank, hstAmount);
+            if (!(await fillRow(blank, hstAmount))) {
+                toast('⚠️ Could not write to the empty line — please try again.', true);
+                return false;
+            }
             toast(`✅ HST added: $${hstAmount.toFixed(2)}  (13% of $${subtotal.toFixed(2)})`);
-            return;
+            return true;
         }
 
         const addBtn = activeForm()?.addBtn();
-        if (!addBtn) { toast('⚠️ Could not find the button that adds a line.', true); return; }
+        if (!addBtn) { toast('⚠️ Could not find the button that adds a line.', true); return false; }
 
         addBtn.click();
 
@@ -202,12 +236,15 @@
             if (updated.length > rows.length) { newRow = updated[updated.length - 1]; break; }
         }
 
-        if (newRow === null) { toast('⚠️ New row did not appear — please try again.', true); return; }
+        if (newRow === null) { toast('⚠️ New row did not appear — please try again.', true); return false; }
 
-        await fillRow(newRow, hstAmount);
+        if (!(await fillRow(newRow, hstAmount))) {
+            toast('⚠️ The new line appeared but could not be filled in.', true);
+            return false;
+        }
         toast(`✅ HST added: $${hstAmount.toFixed(2)}  (13% of $${subtotal.toFixed(2)})`);
+        return true;
     }
-
     // ─── Button inject / remove ───────────────────────────────────────────────────
     function injectButton() {
         if (document.getElementById('pm-hst-btn')) return;
@@ -363,8 +400,10 @@
 
             showHSTWarning(
                 // "Add HST First" — run HST handler then re-trigger save
+                // Only go on to save once the HST actually landed. Saving after
+                // a failed add is the exact outcome this warning exists to stop.
                 async () => {
-                    await handleHST();
+                    if (!(await handleHST())) return;
                     await sleep(500);
                     saveBtn.click();
                 },
